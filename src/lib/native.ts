@@ -1,4 +1,5 @@
 import { Capacitor } from "@capacitor/core";
+import { nativeAuthRoute } from "./nativeAuth";
 
 export const isNative = () => Capacitor.isNativePlatform();
 
@@ -10,11 +11,8 @@ export async function enableNativeNotifications(userId: string): Promise<boolean
     const permission = await LocalNotifications.requestPermissions();
     if (permission.display !== "granted") return false;
 
-    const storageKey = "metalpredict_device_token";
-    const token = localStorage.getItem(storageKey) ?? crypto.randomUUID();
-    localStorage.setItem(storageKey, token);
-    const { supabase } = await import("@/integrations/supabase/client");
-    await supabase.from("device_tokens").upsert({ user_id: userId, token: `local-${token}`, platform: Capacitor.getPlatform() }, { onConflict: "user_id,token" });
+    // Local notification permission is not an FCM push-registration token.
+    // Do not populate the push-token table with fabricated device identifiers.
     return true;
   } catch {
     return false;
@@ -48,19 +46,29 @@ export async function initNative() {
   try {
     const { App } = await import("@capacitor/app");
     const handleUrl = async (url: string) => {
+      const target = nativeAuthRoute(url);
+      if (!target) return;
       const parsed = new URL(url);
+      if (parsed.protocol !== "metalpredict:" || parsed.hostname !== "auth") return;
+      if (!["/callback", "/reset-password"].includes(parsed.pathname)) return;
       const params = new URLSearchParams(parsed.hash.replace(/^#/, ""));
       const accessToken = params.get("access_token");
       const refreshToken = params.get("refresh_token");
       if (accessToken && refreshToken) {
         const { supabase } = await import("@/integrations/supabase/client");
-        await supabase.auth.setSession({ access_token: accessToken, refresh_token: refreshToken });
+        const { error } = await supabase.auth.setSession({ access_token: accessToken, refresh_token: refreshToken });
+        if (error) return;
       }
-      const target = `/auth/callback${parsed.hash || parsed.search || ""}`;
+      const code = parsed.searchParams.get("code");
+      if (code) {
+        const { supabase } = await import("@/integrations/supabase/client");
+        const { error } = await supabase.auth.exchangeCodeForSession(code);
+        if (error) return;
+      }
       window.history.replaceState({}, "", target);
       window.dispatchEvent(new PopStateEvent("popstate"));
     };
-    App.addListener("appUrlOpen", ({ url }) => { void handleUrl(url); });
+    App.addListener("appUrlOpen", ({ url }) => { void handleUrl(url).catch(() => undefined); });
     const launchUrl = await App.getLaunchUrl();
     if (launchUrl?.url) await handleUrl(launchUrl.url);
     App.addListener("backButton", ({ canGoBack }) => {
